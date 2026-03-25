@@ -1,7 +1,7 @@
 import { promises as fs } from 'fs'
 import { db, YougileSession, YougileTask, YougileUser } from './storage.js'
 
-const API_URL = process.env.YG_API_URL ?? 'https://an3-acc2.yougile.com'
+const API_URL = process.env.YG_API_URL ?? 'https://yougile.com'
 const CREDENTIALS_FILE = process.env.YG_CREDENTIALS_FILE ?? './credentials.txt'
 
 interface YougileResponse {
