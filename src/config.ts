@@ -18,6 +18,7 @@ export interface IProcessEnv {
   YG_COMPANY_ID: string
   YG_API_URL?: string
   YG_CREDENTIALS_FILE?: string
+  SOCKS5_PROXY?: string
 }
 
 declare global {
