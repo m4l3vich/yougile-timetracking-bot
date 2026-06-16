@@ -9,6 +9,7 @@
     "dev": "tsx --watch -r dotenv/config src/index.ts",
     "start": "node build/index.js"
   },
+  "packageManager": "pnpm@10.33.0",
   "keywords": [],
   "author": "",
   "license": "ISC",
@@ -21,6 +22,9 @@
     "tsx": "^4.20.6",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.46.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": ["esbuild"]
   },
   "dependencies": {
     "@puregram/hear": "2.1.0-rc.1",
