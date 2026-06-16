@@ -12,18 +12,14 @@ import dayjs from 'dayjs'
 import 'dayjs/locale/ru.js'
 import customParseFormat from 'dayjs/plugin/customParseFormat.js'
 import { BotPayload } from './bot-payload.js'
-import { SocksProxyAgent } from 'socks-proxy-agent'
+import { applySocksDispatcher } from './proxy.js'
 dayjs.locale('ru')
 dayjs.extend(customParseFormat)
 
-let agent = undefined
-if (process.env.SOCKS5_PROXY)
-  agent = new SocksProxyAgent(process.env.SOCKS5_PROXY)
-
-const telegram = Telegram.fromToken(process.env.TG_TOKEN, {
-  agent: agent as never // a quirk of puregram v2 :(
-})
+const telegram = Telegram.fromToken(process.env.TG_TOKEN)
 const sceneManager = new SceneManager()
+
+applySocksDispatcher(telegram)
 
 if (process.env.TG_WHITELIST) {
   const whitelist = process.env.TG_WHITELIST.split(',')
