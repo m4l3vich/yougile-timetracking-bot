@@ -1,4 +1,5 @@
 import test from 'node:test'
+import timers from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -31,7 +32,9 @@ test('REST reports only publish complete scans and attribute signed changes to t
     now += 1500
     paths.push(url)
     assert.equal(init.headers.Authorization, 'Bearer test-secret')
-    return replies.shift()
+    const reply = replies.shift()
+    if (reply instanceof Error) throw reply
+    return reply
   })
   const page = (content, next = false, offset = 0) =>
     Response.json({ content, paging: { next, offset } })
@@ -80,10 +83,38 @@ test('REST reports only publish complete scans and attribute signed changes to t
       change(0, 'w', 0.5)
     ])
   )
+  const waits = []
+  t.mock.method(timers, 'setTimeout', async ms => {
+    waits.push(ms)
+    now += ms
+  })
+  const lastPage = replies.pop()
+  const interrupted = page([change(3, 'u', 10)], true)
+  replies.push(
+    interrupted,
+    new TypeError('fetch failed'),
+    new DOMException('timeout', 'TimeoutError'),
+    new Response(null, { status: 429 }),
+    new Response(null, { status: 503 })
+  )
+  await assert.rejects(generateCountReport(args), /YouGile HTTP 503/)
+  assert.deepEqual(waits, [2000, 4000, 8000])
+  assert.equal(new Set(paths.slice(-4)).size, 1)
+  assert.equal(snapshot(), undefined)
+  const resume = paths.length
+  replies.push(
+    page([task, { id: 'b', title: 'Other' }]),
+    new TypeError('fetch failed'),
+    lastPage
+  )
   const [summary, book] = await Promise.all([
     generateCountReport(args),
     generateXlsxReport(args)
   ])
+  assert.deepEqual(waits, [2000, 4000, 8000, 2000])
+  assert.equal(paths.length, resume + 3)
+  assert.match(paths[resume + 1], /tasks\/b\/log/)
+  assert.equal(paths[resume + 1], paths[resume + 2])
   assert.equal(summary, 'Кол-во часов: -4, кол-во задач: 1')
   assert.equal(warnings.mock.callCount(), 2)
   for (const {

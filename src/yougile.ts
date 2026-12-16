@@ -1,6 +1,7 @@
-import { setTimeout as delay } from 'node:timers/promises'
+import timers from 'node:timers/promises'
 import dayjs from 'dayjs'
 import {
+  checkpointTask,
   knownTasks,
   saveSnapshot,
   snapshot,
@@ -31,23 +32,48 @@ interface Page<T> {
 
 // Reserve one slot per request across user lookups and background scans.
 let nextRequest = 0
-async function page<T>(path: string): Promise<Page<T>> {
+async function request(path: string) {
   const slot = Math.max(Date.now(), nextRequest)
   nextRequest = slot + 1250
-  if (slot > Date.now()) await delay(slot - Date.now())
+  if (slot > Date.now()) await timers.setTimeout(slot - Date.now())
 
   const response = await fetch(`${api}/${path}`, {
     headers: { Authorization: `Bearer ${process.env.YG_API_KEY}` },
     redirect: 'error',
     signal: AbortSignal.timeout(30_000)
-  }).catch(() => {
-    throw new YougileRequestError('YouGile connection failed')
   })
   if (!response.ok) {
     await response.body?.cancel()
-    throw new YougileRequestError(`YouGile HTTP ${response.status}`)
+    return { status: response.status }
   }
-  const data = (await response.json().catch(() => null)) as Page<T> | null
+  return { data: await response.json() }
+}
+
+async function page<T>(path: string): Promise<Page<T>> {
+  let data: Page<T> | undefined
+  for (let attempt = 0; ; attempt++) {
+    let message = 'YouGile connection failed'
+    try {
+      const result = await request(path)
+      if (result.status === undefined) {
+        data = result.data as Page<T>
+        break
+      }
+      const status = result.status
+      message = `YouGile HTTP ${status}`
+      if (status !== 408 && status !== 429 && status < 500)
+        throw new YougileRequestError(message)
+    } catch (error) {
+      if (error instanceof SyntaxError)
+        throw new YougileRequestError('Invalid YouGile page')
+      if (!(error instanceof TypeError) && !(error instanceof DOMException))
+        throw error
+    }
+    if (attempt === 3) throw new YougileRequestError(message)
+    const wait = 2000 * 2 ** attempt
+    logSync(`${message}; retry ${attempt + 1}/3 in ${wait}ms`)
+    await timers.setTimeout(wait)
+  }
   if (
     !Array.isArray(data?.content) ||
     typeof data.paging?.next !== 'boolean' ||
@@ -156,13 +182,13 @@ async function readChanges(
 async function synchronize() {
   const previous = snapshot()
   const startedAt = Date.now()
-  const changes: TimeChange[] = []
+  let changeCount = 0
   const start = previous ? previous.through + 1 : 0
   let total = 0
   let completed = 0
   let stage = 'Loading task list'
   const progress = () =>
-    `${stage}; ${completed}/${total} logs scanned, ${changes.length} time changes, ${Math.floor((Date.now() - startedAt) / 1000)}s elapsed`
+    `${stage}; ${completed}/${total} logs scanned, ${changeCount} time changes, ${Math.floor((Date.now() - startedAt) / 1000)}s elapsed`
   logSync(`Starting ${previous ? 'incremental' : 'initial'} sync; ${stage}`)
   const heartbeat = setInterval(() => logSync(progress()), 30_000).unref()
   try {
@@ -185,7 +211,10 @@ async function synchronize() {
       // List-only polls must not advance the cursor past edits that cancel out.
       const last = known.get(task.id)
       const from = !last ? 0 : last.through == null ? start : last.through + 1
+      const changes: TimeChange[] = []
       await readChanges(task.id, from, through, changes)
+      checkpointTask(task, changes, through)
+      changeCount += changes.length
       completed++
     }
 
@@ -193,7 +222,7 @@ async function synchronize() {
     // The oldest available log entry can expire while a long scan is running.
     const cutoff = dayjs().subtract(1, 'year').valueOf()
     const since = previous && start >= cutoff ? previous.since : cutoff
-    saveSnapshot(tasks, scanned, changes, since, through)
+    saveSnapshot(tasks, since, through)
     stage = 'Sync complete'
     logSync(progress())
   } catch (error) {

@@ -18,6 +18,8 @@ The bot reads [REST v2](https://yougile.com/api) task logs for all tasks visible
 
 The first scan (also after upgrading to selective polling) can take over 20 minutes per 1,000 tasks. Five minutes after each sync, the bot polls the task list and reads logs only for new tasks, changed time-tracking values, or tasks not checked for 24 hours. Edits that cancel out between polls can take until that daily check to appear. Reports wait for an active sync.
 
+The bot retries connection failures, timeouts, HTTP 408, 429 and 5xx after 2, 4 and 8 seconds. If a scan stops, the next sync reuses completed task logs from `data/`, even after a restart. It rereads the interrupted task and publishes results only after the scan completes.
+
 Keep `data/` private and persistent: YouGile only retains a year of history. Changing the key or API URL starts a separate database. Reports starting before available history are rejected.
 
 This bot was created exactly because the weird (_suboptimal_) time tracking implementation in YouGIle.

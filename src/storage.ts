@@ -35,6 +35,12 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS by_user ON changes(userId, timestamp);
   CREATE TABLE IF NOT EXISTS snapshot (since INTEGER NOT NULL, through INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS pending_poll (
+    id TEXT PRIMARY KEY, plan REAL, work REAL, through INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS pending_changes (
+    taskId TEXT NOT NULL, userId TEXT NOT NULL, timestamp INTEGER NOT NULL, hours REAL NOT NULL
+  );
 `)
 
 interface PollState {
@@ -50,6 +56,8 @@ export function knownTasks() {
     .prepare(
       `
     SELECT tasks.id, plan, work, through FROM tasks LEFT JOIN task_poll USING (id)
+    WHERE NOT EXISTS (SELECT 1 FROM pending_poll WHERE id = tasks.id)
+    UNION ALL SELECT id, plan, work, through FROM pending_poll
   `
     )
     .iterate() as Iterable<PollState>
@@ -64,45 +72,56 @@ export function snapshot() {
     | undefined
 }
 
-export function saveSnapshot(
-  tasks: Task[],
-  scanned: Task[],
-  changes: TimeChange[],
-  since: number,
-  through: number
-) {
-  const task = db.prepare(`
-    INSERT INTO tasks VALUES (?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET numericId = excluded.numericId, title = excluded.title
-    WHERE numericId != excluded.numericId OR title != excluded.title
-  `)
-  const poll = db.prepare(
-    'INSERT OR REPLACE INTO task_poll VALUES (?, ?, ?, ?)'
-  )
-  const change = db.prepare('INSERT INTO changes VALUES (?, ?, ?, ?)')
+function transaction(write: () => void) {
   db.exec('BEGIN')
   try {
-    for (const t of tasks) {
-      task.run(t.id, t.idTaskProject || t.idTaskCommon || t.id, t.title)
-    }
-    for (const t of scanned) {
-      poll.run(
-        t.id,
-        t.timeTracking?.plan ?? null,
-        t.timeTracking?.work ?? null,
-        through
-      )
-    }
-    for (const c of changes) {
-      change.run(c.taskId, c.userId, c.timestamp, c.hours)
-    }
-    db.exec('DELETE FROM snapshot')
-    db.prepare('INSERT INTO snapshot VALUES (?, ?)').run(since, through)
+    write()
     db.exec('COMMIT')
   } catch (error) {
     db.exec('ROLLBACK')
     throw error
   }
+}
+
+const poll = db.prepare('INSERT OR REPLACE INTO pending_poll VALUES (?, ?, ?, ?)')
+const change = db.prepare('INSERT INTO pending_changes VALUES (?, ?, ?, ?)')
+
+export function checkpointTask(t: Task, changes: TimeChange[], through: number) {
+  transaction(() => {
+    poll.run(
+      t.id,
+      t.timeTracking?.plan ?? null,
+      t.timeTracking?.work ?? null,
+      through
+    )
+    for (const c of changes) {
+      change.run(c.taskId, c.userId, c.timestamp, c.hours)
+    }
+  })
+}
+
+export function saveSnapshot(tasks: Task[], since: number, through: number) {
+  const task = db.prepare(`
+    INSERT INTO tasks VALUES (?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET numericId = excluded.numericId, title = excluded.title
+    WHERE numericId != excluded.numericId OR title != excluded.title
+  `)
+  transaction(() => {
+    for (const t of tasks) {
+      task.run(t.id, t.idTaskProject || t.idTaskCommon || t.id, t.title)
+    }
+    // Publish checkpoints together; discard new tasks no longer in the list.
+    db.exec(`
+      INSERT OR REPLACE INTO task_poll
+        SELECT * FROM pending_poll WHERE id IN (SELECT id FROM tasks);
+      INSERT INTO changes
+        SELECT * FROM pending_changes WHERE taskId IN (SELECT id FROM tasks);
+      DELETE FROM pending_poll;
+      DELETE FROM pending_changes;
+      DELETE FROM snapshot;
+    `)
+    db.prepare('INSERT INTO snapshot VALUES (?, ?)').run(since, through)
+  })
 }
 
 export function trackedHours(user: string, start: number, end: number) {
