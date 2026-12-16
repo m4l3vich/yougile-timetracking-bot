@@ -1,284 +1,193 @@
-import { promises as fs } from 'fs'
-import { db, YougileSession, YougileTask, YougileUser } from './storage.js'
+import { setTimeout as delay } from 'node:timers/promises'
+import dayjs from 'dayjs'
+import {
+  knownTasks,
+  saveSnapshot,
+  snapshot,
+  Task,
+  TimeChange,
+  trackedHours
+} from './storage.js'
 
-const API_URL = process.env.YG_API_URL ?? 'https://yougile.com'
-const CREDENTIALS_FILE = process.env.YG_CREDENTIALS_FILE ?? './credentials.txt'
+const base = (process.env.YG_API_URL ?? 'https://yougile.com').replace(
+  /\/$/,
+  ''
+)
+const api = base.endsWith('/api-v2') ? base : `${base}/api-v2`
+const interval = 5 * 60_000
 
-interface YougileResponse {
-  result: string
+export class YougileRequestError extends Error {}
+export class HistoryUnavailable extends Error {}
+
+interface Page<T> {
+  content: T[]
+  paging: { next: boolean; offset?: number }
 }
 
-interface YougileLoginResponse extends YougileResponse, YougileSession {}
+// Reserve one slot per request across user lookups and background scans.
+let nextRequest = 0
+async function page<T>(path: string): Promise<Page<T>> {
+  const slot = Math.max(Date.now(), nextRequest)
+  nextRequest = slot + 1250
+  if (slot > Date.now()) await delay(slot - Date.now())
 
-interface YougileTimetrackingResponse extends YougileResponse {
-  isEventsLeft: boolean
-  events: {
-    [key: string]: {
-      type: 'timetracking'
-      obj: string
-      options: {
-        oldValue?: { plan: number; work: number }
-        newValue: { plan: number; work: number }
-      }
-    }
-  }
-}
-
-interface YougileIndexV2Response extends YougileResponse {
-  companies: {
-    users: {
-      [key: string]: { isAdmin: boolean }
-    }
-
-    accounts: {
-      id: string
-      realName: string
-    }[]
-
-    id: string
-    revision: number
-    data: {
-      [key: string]: {
-        id: string
-        dataType: string
-        title: string
-        data?: { by: string }
-      }
-    }
-  }[]
-}
-
-interface YougileNumericIdsResponse extends YougileResponse {
-  numericIdsByProject: Record<string, { id: string; projectId: string }>
-}
-
-async function login(): Promise<void> {
-  try {
-    const credentials = await fs.readFile(CREDENTIALS_FILE, 'utf8')
-    const [email, password] = credentials.trim().split(':')
-
-    if (!email || !password) {
-      throw new Error('invalid credentials format')
-    }
-
-    const response = await requestAPI<YougileLoginResponse>('/data/key', {
-      email,
-      password
-    })
-
-    db.data.session = {
-      key: response.key,
-      userId: response.userId
-    }
-
-    await db.write()
-  } catch (err) {
-    console.error('Login failed:', err)
-    throw err
-  }
-}
-
-interface YougileErrorInfo {
-  status: number
-  url: string
-  requestBody: Record<string, unknown>
-  response: unknown
-}
-
-export class YougileRequestError extends Error {
-  status: number
-  url: string
-  requestBody: Record<string, unknown>
-  response: unknown
-
-  constructor(options: YougileErrorInfo) {
-    super('Request failed: ' + JSON.stringify(options, null, 2))
-
-    this.status = options.status
-    this.url = options.url
-    this.requestBody = options.requestBody
-    this.response = options.response
-  }
-}
-
-async function requestAPI<T extends YougileResponse>(
-  url: string,
-  params: Record<string, unknown>
-): Promise<T> {
-  const resp = await fetch(API_URL + url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params)
+  const response = await fetch(`${api}/${path}`, {
+    headers: { Authorization: `Bearer ${process.env.YG_API_KEY}` },
+    redirect: 'error',
+    signal: AbortSignal.timeout(30_000)
+  }).catch(() => {
+    throw new YougileRequestError('YouGile connection failed')
   })
-
-  const json = resp.headers.get('Content-Type')?.startsWith('application/json')
-    ? ((await resp.json()) as T)
-    : null
-
-  if (json?.result !== 'ok') {
-    throw new YougileRequestError({
-      status: resp.status,
-      url,
-      requestBody: params,
-      response: json ?? (await resp.text())
-    })
+  if (!response.ok) {
+    await response.body?.cancel()
+    throw new YougileRequestError(`YouGile HTTP ${response.status}`)
   }
-
-  return json
+  const data = (await response.json().catch(() => null)) as Page<T> | null
+  if (
+    !Array.isArray(data?.content) ||
+    typeof data.paging?.next !== 'boolean' ||
+    (data.paging.next && !data.content.length)
+  ) {
+    throw new YougileRequestError('Invalid YouGile page')
+  }
+  return data
 }
 
-export async function updateCache(triedLogin = false) {
-  try {
-    if (!db.data.session) await login()
-    if (!db.data.session) throw new Error('failed to authenticate')
-
-    // round down to the hundred: 12345 -> 12300
-    const revision = Math.floor(db.data.revision / 100) * 100
-    let indexResp: YougileIndexV2Response
-
-    try {
-      indexResp = await requestAPI<YougileIndexV2Response>('/data/index-v2', {
-        key: db.data.session.key,
-        userId: db.data.session.userId,
-        minorVersion: 9,
-        acceptAll: false,
-        companies: [{ revision, id: process.env.YG_COMPANY_ID }],
-        v: 9
-      })
-    } catch (err) {
-      if (
-        err instanceof YougileRequestError &&
-        err.status === 500 &&
-        !triedLogin
-      ) {
-        db.data.revision = 0
-        db.data.tasksCache = []
-        return updateCache()
-      } else {
-        throw err
-      }
-    }
-
-    const company = indexResp.companies.find(
-      e => e.id === process.env.YG_COMPANY_ID
+async function list<T extends { id: string }>(resource: string): Promise<T[]> {
+  const items = new Map<string, T>()
+  let offset = 0
+  for (;;) {
+    const deleted = resource === 'tasks' ? '&includeDeleted=true' : ''
+    const { content, paging } = await page<T>(
+      `${resource}?limit=1000&offset=${offset}${deleted}`
     )
-    if (!company) throw new Error('no company in index')
+    if (paging.offset !== offset)
+      throw new YougileRequestError('Invalid list offset')
+    for (const item of content) items.set(item.id, item)
+    if (!paging.next) return [...items.values()]
+    offset += content.length
+  }
+}
 
-    const tasks = Object.values(company.data).filter(e => {
-      if (e.dataType !== 'Hub') return false
-      if (typeof e.data?.by !== 'string') return false
-      return true
+interface User {
+  id: string
+  realName: string
+  email: string
+}
+export let users: User[] = []
+let loadingUsers: Promise<void> | undefined
+export function refreshUsers() {
+  return (loadingUsers ??= list<User>('users')
+    .then(result => {
+      users = result
     })
-
-    const numericIdsResp = await requestAPI<YougileNumericIdsResponse>(
-      '/data/id-tasks/get-ids',
-      {
-        key: db.data.session.key,
-        userId: db.data.session.userId,
-        companyId: process.env.YG_COMPANY_ID,
-        taskIds: tasks.map(e => e.id),
-        v: 8
-      }
-    )
-
-    for (const task of tasks) {
-      if (task.dataType !== 'Hub') continue
-      if (typeof task.data?.by !== 'string') continue
-
-      db.data.tasksCache.push({
-        uuid: task.id,
-        numericId: numericIdsResp.numericIdsByProject[task.id]?.id ?? 'N/A',
-        title: task.title
-      })
-    }
-
-    const users: YougileUser[] = company.accounts.map(e => ({
-      uuid: e.id,
-      name: e.realName
+    .finally(() => {
+      loadingUsers = undefined
     }))
-    db.data.usersCache = users
+}
 
-    db.data.revision = company.revision
-    return db.write()
-  } catch (err) {
-    if (err instanceof YougileRequestError && err.status < 500 && !triedLogin) {
-      await login()
-      return updateCache(true)
+interface LogEntry {
+  timestamp: number
+  type: string
+  userId?: string
+  options?: { oldValue?: { work?: number }; newValue?: { work?: number } }
+}
+
+async function readChanges(
+  taskId: string,
+  since: number,
+  through: number,
+  changes: TimeChange[]
+) {
+  let before = through + 1
+  for (;;) {
+    const { content, paging } = await page<LogEntry>(
+      `tasks/${encodeURIComponent(taskId)}/log?limit=1000&before=${before}`
+    )
+    let oldest = before
+    for (const entry of content) {
+      const { timestamp, type, userId, options } = entry
+      if (
+        !Number.isSafeInteger(timestamp) ||
+        timestamp >= before ||
+        timestamp > oldest
+      ) {
+        throw new YougileRequestError('Invalid log cursor')
+      }
+      oldest = timestamp
+      if (timestamp < since) return
+      if (type !== 'timetracking') continue
+      const previous = options?.oldValue == null ? 0 : options.oldValue.work
+      const current = options?.newValue?.work
+      if (
+        !userId ||
+        previous === undefined ||
+        current === undefined ||
+        !Number.isFinite(previous) ||
+        !Number.isFinite(current)
+      ) {
+        throw new YougileRequestError(
+          `Unsupported time change for task ${taskId}`
+        )
+      }
+      changes.push({ taskId, userId, timestamp, hours: current - previous })
     }
-
-    console.error('Failed to update tasks cache:', err)
-    throw err
+    if (!paging.next || oldest <= since) return
+    before = oldest
   }
 }
 
-async function resolveTaskIds(
-  uuids: Set<string>
-): Promise<Map<string, YougileTask>> {
-  const result: Map<string, YougileTask> = new Map()
-
-  for (const task of db.data.tasksCache) {
-    if (uuids.has(task.uuid)) result.set(task.uuid, task)
-    if (result.size === uuids.size) break
+async function synchronize() {
+  const previous = snapshot()
+  const through = Date.now()
+  const tasks = await list<Task>('tasks')
+  const changes: TimeChange[] = []
+  const start = previous ? previous.through + 1 : 0
+  const known = knownTasks()
+  for (const task of tasks) {
+    await readChanges(task.id, known.has(task.id) ? start : 0, through, changes)
   }
 
-  if (result.size < uuids.size) {
-    await updateCache()
-    return resolveTaskIds(uuids)
-  }
-
-  return result
+  // The oldest available log entry can expire while a long scan is running.
+  const cutoff = dayjs().subtract(1, 'year').valueOf()
+  const since = previous && start >= cutoff ? previous.since : cutoff
+  saveSnapshot(tasks, changes, since, through)
 }
 
-interface TrackerTask extends YougileTask {
-  hours: number
+let scanning: Promise<void> | undefined
+let refreshedAt = 0
+function refreshTasks() {
+  if (Date.now() - refreshedAt < interval) return
+  return (scanning ??= synchronize()
+    .then(() => {
+      refreshedAt = Date.now()
+    })
+    .finally(() => {
+      scanning = undefined
+    }))
+}
+
+export async function syncInBackground() {
+  try {
+    await Promise.all([refreshUsers(), refreshTasks()])
+  } catch (error) {
+    console.error('YouGile sync failed:', error)
+  } finally {
+    setTimeout(syncInBackground, interval).unref()
+  }
 }
 
 export async function getTrackerTasks(
-  filters?: Record<string, unknown>,
-  triedLogin = false
-): Promise<TrackerTask[]> {
-  try {
-    if (!db.data.session) await login()
-    if (!db.data.session) throw new Error('failed to authenticate')
-
-    const trackingJson = await requestAPI<YougileTimetrackingResponse>(
-      '/data/user-events/list-limited',
-      {
-        key: db.data.session.key,
-        userId: db.data.session.userId,
-        companyId: process.env.YG_COMPANY_ID,
-        count: 100,
-        v: 8,
-        filters: { ...filters, action: ['timetracking'] }
-      }
+  user: string,
+  start: number,
+  end: number
+) {
+  await refreshTasks()
+  const saved = snapshot()
+  if (!saved || start < saved.since) {
+    throw new HistoryUnavailable(
+      'Requested dates exceed available YouGile history'
     )
-    const taskIds = new Set(Object.values(trackingJson.events).map(e => e.obj))
-
-    const tasksMap = await resolveTaskIds(taskIds)
-    const result: Map<string, TrackerTask> = new Map()
-
-    for (const item of Object.values(trackingJson.events)) {
-      if (!result.has(item.obj)) {
-        result.set(item.obj, { ...tasksMap.get(item.obj)!, hours: 0 })
-      }
-
-      if (!item.options.newValue?.work) continue
-
-      const task = result.get(item.obj)!
-      const delta =
-        item.options.newValue.work - (item.options.oldValue?.work ?? 0)
-
-      task.hours += delta
-    }
-
-    return [...result.values()]
-  } catch (err) {
-    if (err instanceof YougileRequestError && err.status < 500 && !triedLogin) {
-      await login()
-      return getTrackerTasks(filters, true)
-    }
-
-    console.error('Failed to get tracker data:', err)
-    throw err
   }
+  return trackedHours(user, start, end)
 }

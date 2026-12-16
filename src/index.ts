@@ -13,6 +13,7 @@ import 'dayjs/locale/ru.js'
 import customParseFormat from 'dayjs/plugin/customParseFormat.js'
 import { BotPayload } from './bot-payload.js'
 import { applySocksDispatcher } from './proxy.js'
+import { syncInBackground } from './yougile.js'
 dayjs.locale('ru')
 dayjs.extend(customParseFormat)
 
@@ -79,6 +80,7 @@ sceneManager.addScenes([
   ])
 ])
 
+void syncInBackground()
 telegram.updates.startPolling().then(() => {
   console.log('Bot running')
 })

@@ -1,14 +1,12 @@
 import dayjs from 'dayjs'
 import { InlineKeyboardBuilder, InputMedia, MediaSource } from 'puregram'
-import { db } from '../storage.js'
 import { BotSceneContext } from '../types/bot.js'
 import * as reports from '../reports.js'
 import { PassThrough } from 'stream'
 import { BotPayload, isBotPayload } from '../bot-payload.js'
 import { TelegramMessage } from 'puregram/generated'
-import { YougileRequestError } from '../yougile.js'
-
-const MAX_RETRIES = 3
+import { HistoryUnavailable, users, YougileRequestError } from '../yougile.js'
+import { snapshot } from '../storage.js'
 
 export async function selectReportFormat(ctx: BotSceneContext): Promise<void> {
   if (!ctx.is('callback_query')) return ctx.scene.leave()
@@ -57,9 +55,9 @@ export async function selectReportFormat(ctx: BotSceneContext): Promise<void> {
     format = fmt
   }
 
-  const userName = db.data.usersCache.find(
-    e => e.uuid === ctx.scene.state.userId
-  )?.name
+  const userName =
+    users.find(e => e.id === ctx.scene.state.userId)?.realName ||
+    ctx.scene.state.userId
   const fmtHuman = { count: 'Кол-во часов и задач', xlsx: 'Таблица .xlsx' }[
     format
   ]
@@ -102,110 +100,39 @@ export async function selectReportFormat(ctx: BotSceneContext): Promise<void> {
     payload: refreshParams
   })
 
-  switch (format) {
-    case 'count': {
-      const loaderCtx = await sendLoader
-
-      let reportStr: string | undefined
-      let lastError: unknown
-
-      for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-        try {
-          reportStr = await reports.generateCountReport({
-            user: ctx.scene.state.userId,
-            start: dayjs(ctx.scene.state.dateStart).startOf('day').valueOf(),
-            end: dayjs(ctx.scene.state.dateEnd).endOf('day').valueOf()
-          })
-          break
-        } catch (err) {
-          lastError = err
-          console.error(
-            `[${dayjs().format('YYYY-MM-DD HH:mm:ss')}] Report generation failed (attempt ${attempt}/${MAX_RETRIES}):`
-          )
-          console.error(err)
-        }
-      }
-
-      if (reportStr === undefined) {
-        const errorText = formatErrorMessage(lastError, reportParams)
-        if (isGeneratingAgain) {
-          const msgId = (loaderCtx as TelegramMessage).message_id
-          ctx.telegram.api.editMessageText({
-            chat_id: ctx.from.id,
-            message_id: msgId,
-            text: errorText,
-            reply_markup: refreshKeyboard
-          })
-        } else {
-          ctx.editText(errorText, { reply_markup: refreshKeyboard })
-        }
-        break
-      }
-
-      const reportText = [
-        '📊 Отчёт о таймтрекинге',
-        ...reportParams.slice(0, -1),
-        `- ⏳ ${reportStr}`
-      ].join('\n')
-
-      if (isGeneratingAgain) {
-        const msgId = (loaderCtx as TelegramMessage).message_id
-        ctx.telegram.api.editMessageText({
+  const loaderCtx = await sendLoader
+  const args = {
+    user: ctx.scene.state.userId,
+    start: dayjs(ctx.scene.state.dateStart).startOf('day').valueOf(),
+    end: dayjs(ctx.scene.state.dateEnd).endOf('day').valueOf()
+  }
+  const editText = (text: string) =>
+    isGeneratingAgain
+      ? ctx.telegram.api.editMessageText({
           chat_id: ctx.from.id,
-          message_id: msgId,
-          text: reportText,
+          message_id: (loaderCtx as TelegramMessage).message_id,
+          text,
           reply_markup: refreshKeyboard
         })
-      } else {
-        ctx.editText(reportText, { reply_markup: refreshKeyboard })
-      }
+      : ctx.editText(text, { reply_markup: refreshKeyboard })
 
-      break
-    }
-
-    case 'xlsx': {
-      const loaderCtx = await sendLoader
-
-      let workbook:
-        | Awaited<ReturnType<typeof reports.generateXlsxReport>>
-        | undefined
-      let lastError: unknown
-
-      for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-        try {
-          workbook = await reports.generateXlsxReport({
-            user: ctx.scene.state.userId,
-            start: dayjs(ctx.scene.state.dateStart).startOf('day').valueOf(),
-            end: dayjs(ctx.scene.state.dateEnd).endOf('day').valueOf()
-          })
-          break
-        } catch (err) {
-          lastError = err
-          console.error(
-            `[${dayjs().format('YYYY-MM-DD HH:mm:ss')}] Report generation failed (attempt ${attempt}/${MAX_RETRIES}):`,
-            err
-          )
-        }
-      }
-
-      if (workbook === undefined) {
-        const errorText = formatErrorMessage(lastError, reportParams)
-        if (isGeneratingAgain) {
-          const msgId = (loaderCtx as TelegramMessage).message_id
-          ctx.telegram.api.editMessageText({
-            chat_id: ctx.from.id,
-            message_id: msgId,
-            text: errorText,
-            reply_markup: refreshKeyboard
-          })
-        } else {
-          ctx.editText(errorText, { reply_markup: refreshKeyboard })
-        }
-        break
-      }
-
+  try {
+    const report =
+      format === 'count'
+        ? await reports.generateCountReport(args)
+        : await reports.generateXlsxReport(args)
+    const asOf = dayjs(snapshot()?.through).format('DD.MM.YYYY HH:mm')
+    const details = [...reportParams.slice(0, -1), `Данные на ${asOf}`]
+    if (typeof report === 'string') {
+      const reportText = [
+        '📊 Отчёт о таймтрекинге',
+        ...details,
+        `- ⏳ ${report}`
+      ].join('\n')
+      await editText(reportText)
+    } else {
       const stream = new PassThrough()
-      workbook.xlsx.write(stream)
+      report.xlsx.write(stream)
 
       const userSlug = userName?.replace(/\s/g, '_')
       const filename = `report-${userSlug}-${dateStartShort}-${dateEndShort}.xlsx`
@@ -213,33 +140,39 @@ export async function selectReportFormat(ctx: BotSceneContext): Promise<void> {
       const reportMedia = InputMedia.document(
         MediaSource.stream(stream, { filename }),
         {
-          caption: [
-            '📊 Отчёт о таймтрекинге',
-            ...reportParams.slice(0, -1)
-          ].join('\n')
+          caption: ['📊 Отчёт о таймтрекинге', ...details].join('\n')
         }
       )
 
       if (isGeneratingAgain) {
         const msgId = (loaderCtx as TelegramMessage).message_id
-        ctx.telegram.api.editMessageMedia({
+        await ctx.telegram.api.editMessageMedia({
           chat_id: ctx.from.id,
           message_id: msgId,
           media: reportMedia,
           reply_markup: refreshKeyboard
         })
       } else {
-        ctx.editMedia(reportMedia, { reply_markup: refreshKeyboard })
+        await ctx.editMedia(reportMedia, { reply_markup: refreshKeyboard })
       }
-
-      break
     }
+  } catch (error) {
+    console.error(
+      'Report generation failed:',
+      error instanceof YougileRequestError
+        ? error.message
+        : 'Report unavailable'
+    )
+    await editText(formatErrorMessage(error, reportParams))
   }
 
   return ctx.scene.leave()
 }
 
 function formatErrorMessage(error: unknown, reportParams: string[]): string {
+  if (error instanceof HistoryUnavailable) {
+    return 'За этот период нет полной истории YouGile. Выберите более позднюю дату начала через /start.'
+  }
   const isYougileError = error instanceof YougileRequestError
   const errorSource = isYougileError
     ? '⚠️ Ошибка на стороне YouGile'
@@ -249,7 +182,7 @@ function formatErrorMessage(error: unknown, reportParams: string[]): string {
     : 'Произошла непредвиденная ошибка. Попробуйте позже.'
 
   return [
-    `❌ Не удалось сгенерировать отчёт (${MAX_RETRIES} попытки):`,
+    '❌ Не удалось сгенерировать отчёт:',
     ...reportParams,
     '',
     errorSource,

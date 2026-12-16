@@ -1,23 +1,20 @@
 import { InlineKeyboard } from 'puregram'
-import { db } from '../storage.js'
 import { BotSceneContext } from '../types/bot.js'
-import { updateCache } from '../yougile.js'
+import { refreshUsers, users } from '../yougile.js'
 import { BotPayload, isBotPayload } from '../bot-payload.js'
 import { TelegramInlineKeyboardButton } from 'puregram/generated'
 
 const MAX_USERS_ON_PAGE = 12
 
 function generateUserSelectKeyboard(page: number = 0) {
-  const maxPage = Math.floor(db.data.usersCache.length / MAX_USERS_ON_PAGE)
+  const maxPage = Math.ceil(users.length / MAX_USERS_ON_PAGE) - 1
   let paginationButtons: TelegramInlineKeyboardButton[] = []
-  let users = db.data.usersCache
+  const visible = users.slice(
+    page * MAX_USERS_ON_PAGE,
+    (page + 1) * MAX_USERS_ON_PAGE
+  )
 
-  if (db.data.usersCache.length > MAX_USERS_ON_PAGE) {
-    users = db.data.usersCache.slice(
-      page * MAX_USERS_ON_PAGE,
-      (page + 1) * MAX_USERS_ON_PAGE
-    )
-
+  if (maxPage > 0) {
     paginationButtons = [
       InlineKeyboard.textButton({
         text: '⬅️',
@@ -43,10 +40,10 @@ function generateUserSelectKeyboard(page: number = 0) {
   }
 
   return InlineKeyboard.keyboard([
-    ...users.map(user =>
+    ...visible.map(user =>
       InlineKeyboard.textButton({
-        text: user.name,
-        payload: BotPayload.SelectUser + ':' + user.uuid
+        text: user.realName || user.email,
+        payload: BotPayload.SelectUser + ':' + user.id
       })
     ),
     paginationButtons
@@ -62,8 +59,15 @@ export async function selectUser(ctx: BotSceneContext): Promise<void> {
   }
 
   if (ctx.scene.step.firstTime || !ctx.is('callback_query')) {
-    if (!db.data.usersCache.length) {
-      await updateCache()
+    if (!users.length) {
+      try {
+        await refreshUsers()
+      } catch {
+        await ctx.send(
+          'Не удалось загрузить сотрудников YouGile. Попробуйте /start позже.'
+        )
+        return ctx.scene.leave()
+      }
     }
 
     const keyboard = generateUserSelectKeyboard()
@@ -90,7 +94,7 @@ export async function selectUser(ctx: BotSceneContext): Promise<void> {
   }
 
   if (key === BotPayload.SelectUser) {
-    const userExists = db.data.usersCache.some(e => e.uuid === arg)
+    const userExists = users.some(e => e.id === arg)
 
     if (!userExists) return
     ctx.scene.state.userId = arg

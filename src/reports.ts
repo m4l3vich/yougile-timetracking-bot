@@ -1,6 +1,5 @@
 import ExcelJS from 'exceljs'
-import { getTrackerTasks } from './yougile.js'
-import { db } from './storage.js'
+import { getTrackerTasks, users } from './yougile.js'
 
 export type reportArgs = { user: string; start: number; end: number }
 
@@ -9,10 +8,7 @@ export async function generateCountReport({
   start,
   end
 }: reportArgs): Promise<string> {
-  const tasks = await getTrackerTasks({
-    createdBy: [{ user }],
-    createdAt: { start, end }
-  })
+  const tasks = await getTrackerTasks(user, start, end)
 
   const totalTime = tasks.reduce((acc, e) => acc + e.hours, 0)
   const taskCount = tasks.length
@@ -25,11 +21,8 @@ export async function generateXlsxReport({
   start,
   end
 }: reportArgs): Promise<ExcelJS.Workbook> {
-  const userName = db.data.usersCache.find(e => e.uuid === user)?.name
-  const tasks = await getTrackerTasks({
-    createdBy: [{ user }],
-    createdAt: { start, end }
-  })
+  const userName = users.find(e => e.id === user)?.realName || user
+  const tasks = await getTrackerTasks(user, start, end)
 
   const workbook = new ExcelJS.Workbook()
   await workbook.xlsx.readFile('./template.xlsx')
@@ -43,6 +36,7 @@ export async function generateXlsxReport({
     e.title,
     e.hours.toLocaleString('ru-RU') + 'ч'
   ])
+  if (!rows.length) return workbook
   const newRow = sheet.addRow(rows[0])
   newRow.getCell(1).alignment = { vertical: 'middle', horizontal: 'right' }
   newRow.getCell(2).alignment = {

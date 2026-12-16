@@ -1,27 +1,91 @@
-import { JSONFilePreset } from 'lowdb/node'
+import { createHash } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 
-export interface YougileSession {
-  key: string
-  userId: string
-}
-
-export interface YougileTask {
-  uuid: string
-  numericId: string
+export interface Task {
+  id: string
   title: string
+  idTaskProject?: string
+  idTaskCommon?: string
 }
 
-export interface YougileUser {
-  uuid: string
-  name: string
+export interface TimeChange {
+  taskId: string
+  userId: string
+  timestamp: number
+  hours: number
 }
 
-export interface StorageData {
-  session?: YougileSession
-  revision: number
-  tasksCache: YougileTask[]
-  usersCache: YougileUser[]
+// A company key also determines which projects the caller can see.
+const scope = createHash('sha256')
+  .update(JSON.stringify([process.env.YG_API_URL, process.env.YG_API_KEY]))
+  .digest('hex')
+mkdirSync('data', { recursive: true, mode: 0o700 })
+const db = new DatabaseSync(`data/${scope}.sqlite`)
+db.exec(`
+  CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY, numericId TEXT NOT NULL, title TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS changes (
+    taskId TEXT NOT NULL, userId TEXT NOT NULL, timestamp INTEGER NOT NULL, hours REAL NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS by_user ON changes(userId, timestamp);
+  CREATE TABLE IF NOT EXISTS snapshot (since INTEGER NOT NULL, through INTEGER NOT NULL);
+`)
+
+export function knownTasks() {
+  return new Set(
+    db
+      .prepare('SELECT id FROM tasks')
+      .all()
+      .map(row => row.id)
+  )
 }
 
-const defaultData: StorageData = { tasksCache: [], usersCache: [], revision: 0 }
-export const db = await JSONFilePreset<StorageData>('db.json', defaultData)
+export function snapshot() {
+  return db.prepare('SELECT * FROM snapshot').get() as
+    | { since: number; through: number }
+    | undefined
+}
+
+export function saveSnapshot(
+  tasks: Task[],
+  changes: TimeChange[],
+  since: number,
+  through: number
+) {
+  const task = db.prepare('INSERT OR REPLACE INTO tasks VALUES (?, ?, ?)')
+  const change = db.prepare('INSERT INTO changes VALUES (?, ?, ?, ?)')
+  db.exec('BEGIN')
+  try {
+    for (const t of tasks) {
+      task.run(t.id, t.idTaskProject || t.idTaskCommon || t.id, t.title)
+    }
+    for (const c of changes) {
+      change.run(c.taskId, c.userId, c.timestamp, c.hours)
+    }
+    db.exec('DELETE FROM snapshot')
+    db.prepare('INSERT INTO snapshot VALUES (?, ?)').run(since, through)
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+}
+
+export function trackedHours(user: string, start: number, end: number) {
+  return db
+    .prepare(
+      `
+    SELECT numericId, title, SUM(hours) AS hours
+    FROM changes JOIN tasks ON tasks.id = changes.taskId
+    WHERE userId = ? AND timestamp BETWEEN ? AND ?
+    GROUP BY taskId ORDER BY numericId
+  `
+    )
+    .all(user, start, end) as {
+    numericId: string
+    title: string
+    hours: number
+  }[]
+}

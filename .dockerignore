@@ -6,5 +6,6 @@ build
 .env
 credentials.txt
 db.json
+data/
 .DS_Store
 docs/*

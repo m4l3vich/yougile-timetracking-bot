@@ -14,7 +14,9 @@ The bot is creating the reports based on the hours value set in the "Spent time"
 
 For example, let's assume you set 8 hours in the "Spent time" field. After that, someone else set 12 hours in the same field. The bot will report that you spent 8 hours on this task, and the other user spent 4 hours. If you add more hours, your time will increase etc.
 
-All the data about spent time is shown on the "Event list" page in YouGile, and that's where the bot is taking all data for reports.
+The bot reads [REST v2](https://yougile.com/api) task logs for all tasks visible to the API key. Resetting spent time to zero subtracts the old value from the editor's hours. Use a key with access to every relevant project.
+
+The first scan can take over 20 minutes per 1,000 tasks. Reports wait for an active scan. Five minutes after a scan finishes, another starts. Keep `data/` private and persistent: YouGile only retains a year of history. Changing the key or API URL starts a separate database. Reports starting before available history are rejected.
 
 This bot was created exactly because the weird (_suboptimal_) time tracking implementation in YouGIle.
 
@@ -22,16 +24,14 @@ This bot was created exactly because the weird (_suboptimal_) time tracking impl
 
 `linux/amd64` and `linux/arm64` builds are available.
 
-Create a file called `credentials.txt` and enter username and password to a YouGile user account, divided by `:`, for example: `user@example.com:somepassword`.
-
-**Be sure to store the credentials file securely when using in a production enviroment.** You can use [Docker Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/) for this.
+Put the variables below in a private `.env` file. When upgrading, retire the old `credentials.txt` and `db.json` securely: they may contain a password and session key.
 
 To start the bot, use this command:
 
 ```bash
 docker run \
 	--name yougile-bot \
-  -v ./credentials.txt:/app/credentials.txt \
+  --env-file .env -v yougile-data:/app/data \
   m4l3vich/yougile-timetracking-bot
 ```
 
@@ -40,7 +40,7 @@ Required environment variables:
 | Variable          | Description                                                                                  |
 | ----------------- | -------------------------------------------------------------------------------------------- |
 | **TG_TOKEN**      | Telegram bot token. You can create a Telegram bot using [@BotFather](https://t.me/BotFather) |
-| **YG_COMPANY_ID** | UUID of your company in YouGile **(read below)**                                             |
+| **YG_API_KEY** | Company API key from the YouGile configurator |
 
 Optional environment variables:
 
@@ -50,9 +50,7 @@ Optional environment variables:
   If this is not set, everyone will be able to use the bot.
 - **YG_API_URL**: URL for the YouGile's API server.  
   In most cases, you don't need to set this variable.  
-  The default value is `https://an3-acc2.yougile.com`
-- **YG_CREDENTIALS_FILE**: Path to YouGile user's credentials file.  
-  Default value: `./credentials.txt`
+  The default value is `https://yougile.com/api-v2`
 - **SOCKS5_PROXY**: SOCKS5 proxy server address to route Telegram bot traffic through.  
   Format: `socks5://{user}:{pass}@{addr}:{port}` or `socks5://{addr}:{port}`
 
@@ -64,17 +62,4 @@ You will need latest [Node.js LTS](https://nodejs.org/en/download) and [PNPM](ht
 2. Install dependencies: `pnpm install`
 3. Build the app: `pnpm build`
 4. Create `.env` file with all the environment variables
-5. Create `credentials.txt` file with YouGile username and password
-6. Run the app: `pnpm start` or `node build/index.js`
-
-# How do I get YG_COMPANY_ID?
-
-Unfortunately, this is not that easy.
-
-1. Open YouGile in Chrome
-2. Open DevTools (F12) -> Network tab
-3. Select the "Fetch/XHR" filter
-4. Refresh the page
-5. Find a request that will contain `companyId` in its payload, for example:  
-   ![company-id](docs/company-id.webp)
-6. Copy the value (without quotes!) and use it
+5. Run the app with Node.js 24: `pnpm start` or `node build/index.js`
