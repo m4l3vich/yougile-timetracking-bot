@@ -16,7 +16,9 @@ For example, let's assume you set 8 hours in the "Spent time" field. After that,
 
 The bot reads [REST v2](https://yougile.com/api) task logs for all tasks visible to the API key. Resetting spent time to zero subtracts the old value from the editor's hours. Use a key with access to every relevant project.
 
-The first scan can take over 20 minutes per 1,000 tasks. Reports wait for an active scan. Five minutes after a scan finishes, another starts. Keep `data/` private and persistent: YouGile only retains a year of history. Changing the key or API URL starts a separate database. Reports starting before available history are rejected.
+The first scan (also after upgrading to selective polling) can take over 20 minutes per 1,000 tasks. Five minutes after each sync, the bot polls the task list and reads logs only for new tasks, changed time-tracking values, or tasks not checked for 24 hours. Edits that cancel out between polls can take until that daily check to appear. Reports wait for an active sync.
+
+Keep `data/` private and persistent: YouGile only retains a year of history. Changing the key or API URL starts a separate database. Reports starting before available history are rejected.
 
 This bot was created exactly because the weird (_suboptimal_) time tracking implementation in YouGIle.
 

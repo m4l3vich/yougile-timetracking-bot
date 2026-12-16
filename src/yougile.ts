@@ -15,6 +15,11 @@ const base = (process.env.YG_API_URL ?? 'https://yougile.com').replace(
 )
 const api = base.endsWith('/api-v2') ? base : `${base}/api-v2`
 const interval = 5 * 60_000
+const reconcileAfter = 24 * 60 * 60_000
+
+function logSync(message: string) {
+  console.log(`[${dayjs().format('YYYY-MM-DD HH:mm:ss')}] YouGile: ${message}`)
+}
 
 export class YougileRequestError extends Error {}
 export class HistoryUnavailable extends Error {}
@@ -80,6 +85,7 @@ export function refreshUsers() {
   return (loadingUsers ??= list<User>('users')
     .then(result => {
       users = result
+      logSync(`Loaded ${users.length} users`)
     })
     .finally(() => {
       loadingUsers = undefined
@@ -117,20 +123,30 @@ async function readChanges(
       oldest = timestamp
       if (timestamp < since) return
       if (type !== 'timetracking') continue
-      const previous = options?.oldValue == null ? 0 : options.oldValue.work
+      const previous = options?.oldValue?.work
       const current = options?.newValue?.work
       if (
+        previous === undefined &&
+        current === undefined &&
+        options?.newValue != null &&
+        typeof options.newValue === 'object'
+      )
+        continue
+      const baseline = previous === undefined ? 0 : previous
+      if (
         !userId ||
-        previous === undefined ||
         current === undefined ||
-        !Number.isFinite(previous) ||
+        !Number.isFinite(baseline) ||
         !Number.isFinite(current)
       ) {
-        throw new YougileRequestError(
-          `Unsupported time change for task ${taskId}`
+        console.warn(
+          new YougileRequestError(`Unsupported time change for task ${taskId}`),
+          entry
         )
+        continue
       }
-      changes.push({ taskId, userId, timestamp, hours: current - previous })
+      if (current !== baseline)
+        changes.push({ taskId, userId, timestamp, hours: current - baseline })
     }
     if (!paging.next || oldest <= since) return
     before = oldest
@@ -139,19 +155,53 @@ async function readChanges(
 
 async function synchronize() {
   const previous = snapshot()
-  const through = Date.now()
-  const tasks = await list<Task>('tasks')
+  const startedAt = Date.now()
   const changes: TimeChange[] = []
   const start = previous ? previous.through + 1 : 0
-  const known = knownTasks()
-  for (const task of tasks) {
-    await readChanges(task.id, known.has(task.id) ? start : 0, through, changes)
-  }
+  let total = 0
+  let completed = 0
+  let stage = 'Loading task list'
+  const progress = () =>
+    `${stage}; ${completed}/${total} logs scanned, ${changes.length} time changes, ${Math.floor((Date.now() - startedAt) / 1000)}s elapsed`
+  logSync(`Starting ${previous ? 'incremental' : 'initial'} sync; ${stage}`)
+  const heartbeat = setInterval(() => logSync(progress()), 30_000).unref()
+  try {
+    const tasks = await list<Task>('tasks')
+    const through = Date.now()
+    const known = knownTasks()
+    const scanned = tasks.filter(task => {
+      const last = known.get(task.id)
+      return (
+        last?.through == null ||
+        through - last.through >= reconcileAfter ||
+        last.work !== (task.timeTracking?.work ?? null) ||
+        last.plan !== (task.timeTracking?.plan ?? null)
+      )
+    })
+    total = scanned.length
+    logSync(`Loaded ${tasks.length} tasks; checking ${total} logs`)
+    for (const task of scanned) {
+      stage = `Reading history for task ${task.id}`
+      // List-only polls must not advance the cursor past edits that cancel out.
+      const last = known.get(task.id)
+      const from = !last ? 0 : last.through == null ? start : last.through + 1
+      await readChanges(task.id, from, through, changes)
+      completed++
+    }
 
-  // The oldest available log entry can expire while a long scan is running.
-  const cutoff = dayjs().subtract(1, 'year').valueOf()
-  const since = previous && start >= cutoff ? previous.since : cutoff
-  saveSnapshot(tasks, changes, since, through)
+    stage = 'Saving snapshot'
+    // The oldest available log entry can expire while a long scan is running.
+    const cutoff = dayjs().subtract(1, 'year').valueOf()
+    const since = previous && start >= cutoff ? previous.since : cutoff
+    saveSnapshot(tasks, scanned, changes, since, through)
+    stage = 'Sync complete'
+    logSync(progress())
+  } catch (error) {
+    logSync(`Sync failed during ${progress()}`)
+    throw error
+  } finally {
+    clearInterval(heartbeat)
+  }
 }
 
 let scanning: Promise<void> | undefined
@@ -182,12 +232,23 @@ export async function getTrackerTasks(
   start: number,
   end: number
 ) {
-  await refreshTasks()
+  const inProgress = Boolean(scanning)
+  const refresh = refreshTasks()
+  if (refresh) {
+    logSync(`Report waiting for ${inProgress ? 'ongoing' : 'new'} sync`)
+    await refresh
+  } else {
+    logSync('Report using cached snapshot')
+  }
   const saved = snapshot()
   if (!saved || start < saved.since) {
     throw new HistoryUnavailable(
       'Requested dates exceed available YouGile history'
     )
   }
-  return trackedHours(user, start, end)
+  const tasks = trackedHours(user, start, end)
+  logSync(
+    `Report data ready: ${tasks.length} tasks from snapshot at ${new Date(saved.through).toISOString()}`
+  )
+  return tasks
 }
