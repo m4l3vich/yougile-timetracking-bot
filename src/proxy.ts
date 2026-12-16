@@ -39,9 +39,9 @@ export function applySocksDispatcher(telegram: Telegram) {
   // INFO: `onRequestIntercept` runs *after* puregram rebuilds `init` for media
   // uploads, `onBeforeRequest` runs before it — so hooking here guarantees the
   // dispatcher survives on every request, including `sendDocument` & friends
-  telegram.onRequestIntercept(context => {
-    context.init.dispatcher = dispatcher
-    return context
+  telegram.useHook('onRequestIntercept', (context, next) => {
+    Object.assign(context.init!, { dispatcher })
+    return next()
   })
 
   console.log(

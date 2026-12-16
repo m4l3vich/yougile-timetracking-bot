@@ -29,14 +29,13 @@
     }
   },
   "dependencies": {
-    "@puregram/hear": "2.1.0-rc.1",
-    "@puregram/scenes": "^2.0.1",
-    "@puregram/session": "^3.2.4",
+    "@puregram/scenes": "^3.2.0",
+    "@puregram/session": "^4.2.1",
     "dayjs": "^1.11.18",
     "dotenv": "^16.6.1",
     "exceljs": "^4.4.0",
     "fetch-socks": "^1.3.3",
     "node-convert": "^0.1.1",
-    "puregram": "^2.26.8"
+    "puregram": "^3.14.0"
   }
 }

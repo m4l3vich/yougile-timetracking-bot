@@ -1,8 +1,7 @@
-import { InlineKeyboard } from 'puregram'
+import { InlineKeyboard, type TelegramInlineKeyboardButton } from 'puregram'
 import { BotSceneContext } from '../types/bot.js'
 import { refreshUsers, users } from '../yougile.js'
 import { BotPayload, isBotPayload } from '../bot-payload.js'
-import { TelegramInlineKeyboardButton } from 'puregram/generated'
 
 const MAX_USERS_ON_PAGE = 12
 
@@ -39,41 +38,41 @@ function generateUserSelectKeyboard(page: number = 0) {
     ]
   }
 
-  return InlineKeyboard.keyboard([
-    ...visible.map(user =>
-      InlineKeyboard.textButton({
-        text: user.realName || user.email,
-        payload: BotPayload.SelectUser + ':' + user.id
-      })
-    ),
-    paginationButtons
+  const rows = visible.map(user => [
+    InlineKeyboard.textButton({
+      text: user.realName || user.email,
+      payload: BotPayload.SelectUser + ':' + user.id
+    })
   ])
+  if (paginationButtons.length) rows.push(paginationButtons)
+  return InlineKeyboard.keyboard(rows)
 }
 
 export async function selectUser(ctx: BotSceneContext): Promise<void> {
   if (
-    ctx.is('callback_query') &&
-    ctx.payload.data?.startsWith(BotPayload.GenerateAgain + ':')
+    ctx.kind === 'callback_query' &&
+    ctx.data?.startsWith(BotPayload.GenerateAgain + ':')
   ) {
     return ctx.scene.step.go(2)
   }
 
-  if (ctx.scene.step.firstTime || !ctx.is('callback_query')) {
+  if (ctx.scene.step.firstTime || ctx.kind === 'message') {
     if (!users.length) {
       try {
         await refreshUsers()
       } catch {
-        await ctx.send(
+        const error =
           'Не удалось загрузить сотрудников YouGile. Попробуйте /start позже.'
-        )
+        if (ctx.kind === 'message') await ctx.send(error)
+        else await ctx.edit(error)
         return ctx.scene.leave()
       }
     }
 
     const keyboard = generateUserSelectKeyboard()
 
-    if (ctx.is('callback_query')) {
-      await ctx.editText('[1/3] 👤 Выберите сотрудника:', {
+    if (ctx.kind === 'callback_query') {
+      await ctx.edit('[1/3] 👤 Выберите сотрудника:', {
         reply_markup: keyboard
       })
       return
@@ -83,11 +82,11 @@ export async function selectUser(ctx: BotSceneContext): Promise<void> {
     return
   }
 
-  const [key, arg] = (ctx.payload.data ?? '').split(':')
-  if (!isBotPayload(key)) return void ctx.answerCallbackQuery()
+  const [key, arg] = (ctx.data ?? '').split(':')
+  if (!isBotPayload(key)) return
 
   if (key === BotPayload.SelectUserPagination && !Number.isNaN(arg)) {
-    await ctx.editText('[1/3] 👤 Выберите сотрудника:', {
+    await ctx.edit('[1/3] 👤 Выберите сотрудника:', {
       reply_markup: generateUserSelectKeyboard(Number(arg))
     })
     return
@@ -101,6 +100,4 @@ export async function selectUser(ctx: BotSceneContext): Promise<void> {
 
     return ctx.scene.step.next()
   }
-
-  return void ctx.answerCallbackQuery()
 }

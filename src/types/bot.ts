@@ -1,6 +1,6 @@
-import { StepContext } from '@puregram/scenes'
-import { CallbackQueryContext, MessageContext } from 'puregram'
+import type { StepContext } from '@puregram/scenes'
+import type { CallbackQueryUpdate, MessageUpdate } from 'puregram'
 
 export type MainSceneState = Record<'userId' | 'dateStart' | 'dateEnd', string>
-export type BotSceneContext = (MessageContext | CallbackQueryContext) &
-  StepContext<MainSceneState>
+export type BotUpdate = MessageUpdate | CallbackQueryUpdate
+export type BotSceneContext = StepContext<MainSceneState, BotUpdate>

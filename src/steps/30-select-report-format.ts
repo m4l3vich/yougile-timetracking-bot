@@ -4,20 +4,17 @@ import { BotSceneContext } from '../types/bot.js'
 import * as reports from '../reports.js'
 import { PassThrough } from 'stream'
 import { BotPayload, isBotPayload } from '../bot-payload.js'
-import { TelegramMessage } from 'puregram/generated'
 import { HistoryUnavailable, users, YougileRequestError } from '../yougile.js'
 import { snapshot } from '../storage.js'
 
 export async function selectReportFormat(ctx: BotSceneContext): Promise<void> {
-  if (!ctx.is('callback_query')) return ctx.scene.leave()
-  const isGeneratingAgain = ctx.payload.data?.startsWith(
-    BotPayload.GenerateAgain + ':'
-  )
+  if (ctx.kind !== 'callback_query') return ctx.scene.leave()
+  const isGeneratingAgain = ctx.data?.startsWith(BotPayload.GenerateAgain + ':')
   let format: string
 
   if (isGeneratingAgain) {
-    format = ctx.payload.data?.split(':').pop() ?? ''
-    if (!format) return void ctx.answerCallbackQuery()
+    format = ctx.data?.split(':').pop() ?? ''
+    if (!format) return
   } else if (ctx.scene.step.firstTime) {
     const keyboard = new InlineKeyboardBuilder()
       .textButton({
@@ -33,15 +30,15 @@ export async function selectReportFormat(ctx: BotSceneContext): Promise<void> {
       .textButton({ text: '⬅️ Назад', payload: BotPayload.GoBack })
       .row()
 
-    await ctx.editText('[3/3] 🗂 Выберите формат отчёта:', {
+    await ctx.edit('[3/3] 🗂 Выберите формат отчёта:', {
       reply_markup: keyboard
     })
     return
   } else {
-    const payload = ctx.payload.data
+    const payload = ctx.data
     const formats = ['count', 'xlsx']
 
-    const [key, fmt] = (ctx.payload.data ?? '').split(':')
+    const [key, fmt] = (payload ?? '').split(':')
 
     if (payload === BotPayload.GoBack) return ctx.scene.step.previous()
     if (
@@ -49,7 +46,7 @@ export async function selectReportFormat(ctx: BotSceneContext): Promise<void> {
       key !== BotPayload.SelectFormat ||
       !formats.includes(fmt)
     ) {
-      return void ctx.answerCallbackQuery()
+      return
     }
 
     format = fmt
@@ -75,10 +72,10 @@ export async function selectReportFormat(ctx: BotSceneContext): Promise<void> {
   ]
 
   const loaderText = ['Генерирую отчёт:', ...reportParams].join('\n')
-  const sendLoader = isGeneratingAgain
-    ? // this bot won't be used in groups, so we can use ctx.from.id
-      ctx.telegram.api.sendMessage({ chat_id: ctx.from.id, text: loaderText })
-    : ctx.editText(loaderText)
+  const target = isGeneratingAgain
+    ? await ctx.send(ctx.from.id, loaderText)
+    : ctx
+  if (!isGeneratingAgain) await ctx.edit(loaderText)
 
   const timestamp = dayjs().format('YYYY-MM-DD HH:mm:ss')
   console.log(
@@ -100,21 +97,13 @@ export async function selectReportFormat(ctx: BotSceneContext): Promise<void> {
     payload: refreshParams
   })
 
-  const loaderCtx = await sendLoader
   const args = {
     user: ctx.scene.state.userId,
     start: dayjs(ctx.scene.state.dateStart).startOf('day').valueOf(),
     end: dayjs(ctx.scene.state.dateEnd).endOf('day').valueOf()
   }
   const editText = (text: string) =>
-    isGeneratingAgain
-      ? ctx.telegram.api.editMessageText({
-          chat_id: ctx.from.id,
-          message_id: (loaderCtx as TelegramMessage).message_id,
-          text,
-          reply_markup: refreshKeyboard
-        })
-      : ctx.editText(text, { reply_markup: refreshKeyboard })
+    target.edit(text, { reply_markup: refreshKeyboard })
 
   try {
     const report =
@@ -144,17 +133,7 @@ export async function selectReportFormat(ctx: BotSceneContext): Promise<void> {
         }
       )
 
-      if (isGeneratingAgain) {
-        const msgId = (loaderCtx as TelegramMessage).message_id
-        await ctx.telegram.api.editMessageMedia({
-          chat_id: ctx.from.id,
-          message_id: msgId,
-          media: reportMedia,
-          reply_markup: refreshKeyboard
-        })
-      } else {
-        await ctx.editMedia(reportMedia, { reply_markup: refreshKeyboard })
-      }
+      await target.editMedia(reportMedia, { reply_markup: refreshKeyboard })
     }
   } catch (error) {
     console.error(

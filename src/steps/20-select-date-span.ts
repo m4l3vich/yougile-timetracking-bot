@@ -4,13 +4,10 @@ import { BotSceneContext } from '../types/bot.js'
 import { BotPayload } from '../bot-payload.js'
 
 export async function selectDateSpan(ctx: BotSceneContext): Promise<void> {
-  if (!ctx.is('callback_query')) return ctx.scene.leave()
+  if (ctx.kind !== 'callback_query') return ctx.scene.leave()
 
   const currentMonth = dayjs().format('YYYY-MM')
-  if (
-    ctx.scene.step.firstTime ||
-    ctx.payload.data === BotPayload.CloseCalendar
-  ) {
+  if (ctx.scene.step.firstTime || ctx.data === BotPayload.CloseCalendar) {
     ctx.scene.state.dateStart = ''
     ctx.scene.state.dateEnd = ''
     const keyboard = new InlineKeyboardBuilder()
@@ -31,11 +28,11 @@ export async function selectDateSpan(ctx: BotSceneContext): Promise<void> {
       .row()
       .textButton({ text: '⬅️ Назад', payload: BotPayload.GoBack })
 
-    await ctx.editText('[2/3] 📅 Выберите даты:', { reply_markup: keyboard })
+    await ctx.edit('[2/3] 📅 Выберите даты:', { reply_markup: keyboard })
     return
   }
 
-  const [key, arg] = (ctx.payload.data ?? '').split(':')
+  const [key, arg] = (ctx.data ?? '').split(':')
 
   switch (key) {
     case BotPayload.GoBack:
@@ -81,7 +78,7 @@ export async function selectDateSpan(ctx: BotSceneContext): Promise<void> {
         })
       }
 
-      await ctx.editText(text, { reply_markup: calKeyboard })
+      await ctx.edit(text, { reply_markup: calKeyboard })
       return
     }
 
@@ -105,17 +102,13 @@ export async function selectDateSpan(ctx: BotSceneContext): Promise<void> {
           payload: BotPayload.RemoveDateStart + ':' + currentMonth
         })
 
-        await ctx.editText(
+        await ctx.edit(
           `[2/3] 📅 Выберите даты:\nВыбрана дата начала: ${dateHuman}`,
           { reply_markup: calKeyboard }
         )
         return
       }
     }
-
-    default:
-      await ctx.answerCallbackQuery()
-      return
   }
 }
 

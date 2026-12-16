@@ -3,9 +3,9 @@ import './config.js'
 
 import { Telegram } from 'puregram'
 import { session } from '@puregram/session'
-import { SceneManager, StepContext, StepScene } from '@puregram/scenes'
+import { scenes, StepScene } from '@puregram/scenes'
 
-import { BotSceneContext, MainSceneState } from './types/bot.js'
+import type { BotUpdate, MainSceneState } from './types/bot.js'
 import * as sceneSteps from './steps/index.js'
 
 import dayjs from 'dayjs'
@@ -17,70 +17,66 @@ import { syncInBackground } from './yougile.js'
 dayjs.locale('ru')
 dayjs.extend(customParseFormat)
 
-const telegram = Telegram.fromToken(process.env.TG_TOKEN)
-const sceneManager = new SceneManager()
-
+const telegram = Telegram.fromToken(process.env.TG_TOKEN, {
+  autoAnswerCallbackQuery: true
+})
 applySocksDispatcher(telegram)
 
-if (process.env.TG_WHITELIST) {
-  const whitelist = process.env.TG_WHITELIST.split(',')
-  telegram.updates.use((ctx, next) => {
-    if (!ctx.is(['message', 'callback_query'])) return
+const whitelist = process.env.TG_WHITELIST
+  ? new Set(process.env.TG_WHITELIST.split(','))
+  : undefined
 
-    const userId =
-      ctx.update?.callback_query?.from.id.toString() ??
-      ctx.update?.message?.from?.id.toString() ??
-      ''
-
-    if (whitelist.includes(userId)) return next()
-  })
-}
-
-telegram.updates.on(['message', 'callback_query'], session())
-telegram.updates.on(['message', 'callback_query'], sceneManager.middleware)
-telegram.updates.on(
-  ['message', 'callback_query'],
-  sceneManager.middlewareIntercept
+telegram.use(
+  (ctx, next) => {
+    if (!ctx.is('message') && !ctx.is('callback_query')) return
+    if (!ctx.from || (whitelist && !whitelist.has(String(ctx.from.id)))) return
+    return next()
+  },
+  { priority: 'high' }
 )
 
-telegram.updates.on<'message', StepContext>('message', ctx => {
+const main = new StepScene<MainSceneState, BotUpdate>('main', [
+  sceneSteps.selectUser,
+  sceneSteps.selectDateSpan,
+  sceneSteps.selectReportFormat
+])
+
+const bot = telegram.extend(session()).extend(
+  scenes({
+    scenes: [main],
+    passthrough: ctx =>
+      (ctx.is('message') && !!ctx.text?.startsWith('/start')) ||
+      (ctx.is('callback_query') &&
+        !!ctx.data?.startsWith(BotPayload.GenerateAgain + ':'))
+  })
+)
+
+bot.onMessage(ctx => {
   if (ctx.text?.startsWith('/start')) return ctx.scene.enter('main')
 })
 
-telegram.updates.on<'callback_query', StepContext>(
-  'callback_query',
-  (ctx, next) => {
-    if (!ctx.payload.data?.startsWith(BotPayload.GenerateAgain + ':'))
-      return next()
+bot.onCallbackQuery(ctx => {
+  if (!ctx.data?.startsWith(BotPayload.GenerateAgain + ':')) return
+  const [, userId, dateStart, dateEnd, format] = ctx.data.split(':')
+  if (!userId || !dateStart || !dateEnd || !['count', 'xlsx'].includes(format))
+    return
 
-    // report format will be parsed in the step handler
-    const [userId, dateStart, dateEnd] = ctx.payload.data.split(':').slice(1)
-
-    // restore dashes in UUID
-    const userIdWithDashes = userId.replace(
-      /(.{8})(.{4})(.{4})(.{4})(.{12})/,
-      '$1-$2-$3-$4-$5'
-    )
-
-    const state: MainSceneState = {
-      userId: userIdWithDashes,
-      dateStart: dayjs(dateStart, 'YYYYMMDD').format('YYYY-MM-DD'),
-      dateEnd: dayjs(dateEnd, 'YYYYMMDD').format('YYYY-MM-DD')
-    }
-
-    ctx.scene.enter('main', { state })
+  const state: MainSceneState = {
+    userId: userId.replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, '$1-$2-$3-$4-$5'),
+    dateStart: dayjs(dateStart, 'YYYYMMDD').format('YYYY-MM-DD'),
+    dateEnd: dayjs(dateEnd, 'YYYYMMDD').format('YYYY-MM-DD')
   }
-)
+  return ctx.scene.enter('main', { state })
+})
 
-sceneManager.addScenes([
-  new StepScene<BotSceneContext>('main', [
-    sceneSteps.selectUser,
-    sceneSteps.selectDateSpan,
-    sceneSteps.selectReportFormat
-  ])
-])
+bot.catch((error, ctx) => {
+  console.error(`Telegram update ${ctx.raw.update_id} failed:`, error.message)
+})
 
 void syncInBackground()
-telegram.updates.startPolling().then(() => {
-  console.log('Bot running')
+await bot.startPolling({
+  allowedUpdates: ['message', 'callback_query'],
+  sequentializeBy: raw =>
+    (raw.message?.from ?? raw.callback_query?.from)?.id.toString()
 })
+console.log('Bot running')
