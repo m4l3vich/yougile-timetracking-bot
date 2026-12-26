@@ -234,16 +234,10 @@ async function synchronize() {
 }
 
 let scanning: Promise<void> | undefined
-let refreshedAt = 0
 function refreshTasks() {
-  if (Date.now() - refreshedAt < interval) return
-  return (scanning ??= synchronize()
-    .then(() => {
-      refreshedAt = Date.now()
-    })
-    .finally(() => {
-      scanning = undefined
-    }))
+  return (scanning ??= synchronize().finally(() => {
+    scanning = undefined
+  }))
 }
 
 export async function syncInBackground() {
@@ -261,14 +255,8 @@ export async function getTrackerTasks(
   start: number,
   end: number
 ) {
-  const inProgress = Boolean(scanning)
-  const refresh = refreshTasks()
-  if (refresh) {
-    logSync(`Report waiting for ${inProgress ? 'ongoing' : 'new'} sync`)
-    await refresh
-  } else {
-    logSync('Report using cached snapshot')
-  }
+  logSync(`Report waiting for ${scanning ? 'ongoing' : 'new'} sync`)
+  await refreshTasks()
   const saved = snapshot()
   if (!saved || start < saved.since) {
     throw new HistoryUnavailable(

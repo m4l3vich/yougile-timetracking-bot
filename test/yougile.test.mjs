@@ -121,6 +121,8 @@ test('REST reports only publish complete scans and attribute signed changes to t
     arguments: [error]
   } of warnings.mock.calls)
     assert.match(error.message, /Unsupported time change for task b/)
+  const other = { id: 'b', title: 'Other' }
+  for (let i = 0; i < 5; i++) replies.push(page([task, other]))
   assert.deepEqual(await getTrackerTasks('v', start - 1, start), [])
   assert.equal((await getTrackerTasks('w', start, start))[0].hours, 0.5)
   assert.equal(book.worksheets[0].getCell('B1').value, 'Alex')
@@ -139,20 +141,18 @@ test('REST reports only publish complete scans and attribute signed changes to t
     0
   )
   await assert.rejects(getTrackerTasks('u', 0, now), HistoryUnavailable)
-  now += 310000
   const previous = snapshot()
   const renamed = { ...task, title: 'Reviewed' }
   const beforePoll = paths.length
   replies.push(page([renamed]))
   assert.equal(await generateCountReport(args), summary)
   assert.equal(paths.length, beforePoll + 1)
+  replies.push(page([renamed]))
   assert.equal((await getTrackerTasks('u', start, now))[0].title, 'Reviewed')
   assert.ok(snapshot().through > previous.through)
-  now += 310000
   const saved = snapshot()
   const recent = change(now - start - 1, 'u', 1, 0)
   const changed = { ...renamed, timeTracking: { work: 1 } }
-  const other = { id: 'b', title: 'Other' }
   replies.push(
     page([other, changed]),
     page([recent], true),
@@ -166,9 +166,11 @@ test('REST reports only publish complete scans and attribute signed changes to t
     page([recent, change(3, 'u', 0, 12)]),
     page([change(0, 'z', 2)])
   )
-  assert.equal((await getTrackerTasks('u', start, now))[0].hours, -3)
+  const updated = await generateXlsxReport({ ...args, end: now })
+  assert.equal(updated.worksheets[0].getCell('C2').value, -3)
   assert.match(paths.at(-2), /tasks\/a\/log/)
   assert.match(paths.at(-1), /tasks\/c\/log/)
+  replies.push(page([other, changed, added]))
   assert.equal((await getTrackerTasks('z', start, now))[0].hours, 2)
 
   const hidden = now - start
@@ -181,6 +183,7 @@ test('REST reports only publish complete scans and attribute signed changes to t
     page([change(hidden + 1, 'u', 1, 3), change(hidden, 'v', 3, 1), recent])
   )
   assert.equal((await getTrackerTasks('v', start + hidden, now))[0].hours, 2)
+  replies.push(page([changed]))
   assert.equal((await getTrackerTasks('u', start, now))[0].hours, -5)
 
   now += 310000
